@@ -1,11 +1,93 @@
 import logging
 import os
+import warnings
 import xarray as xr
 import numpy as np
 import pandas as pd
 from dscim.descriptors import cachedproperty
 
 logger = logging.getLogger(__name__)
+
+GEOGRAPHIES = ("globe", "ir", "country")
+
+
+def normalize_geography(geography):
+    """Return the canonical spelling of a ``geography`` argument.
+
+    ``None`` means ``"globe"``, which is the behaviour dscim had before the
+    parameter existed. ``"global"`` is accepted as a deprecated alias of
+    ``"globe"``. Anything else must be one of ``GEOGRAPHIES``.
+
+    Parameters
+    ----------
+    geography : str or None
+
+    Returns
+    -------
+    str
+        One of ``"globe"``, ``"ir"``, ``"country"``.
+    """
+    if geography is None:
+        return "globe"
+    if geography == "global":
+        warnings.warn(
+            "geography='global' is deprecated and will be removed in a future "
+            "release; use geography='globe'.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        return "globe"
+    if geography not in GEOGRAPHIES:
+        raise ValueError(
+            f"Unknown geography {geography!r}. Valid options: {list(GEOGRAPHIES)}."
+        )
+    return geography
+
+
+def resolve_country_mapping_path(country_mapping_path=None, kwargs=None):
+    """Return the path of the ISO -> MatchedISO csv, honouring the old name.
+
+    ``country_mapping_path`` is the public name. ``country_ISOs``, passed
+    through ``**kwargs``, is the older name; it is still accepted and emits a
+    DeprecationWarning that names both. If both are given,
+    ``country_mapping_path`` wins.
+    """
+    legacy = (kwargs or {}).get("country_ISOs")
+    if legacy is not None:
+        warnings.warn(
+            "`country_ISOs` is deprecated and will be removed in a future "
+            "release; pass the same csv as `country_mapping_path`. Until then "
+            "both populate `self.country_mapping`.",
+            DeprecationWarning,
+            stacklevel=3,
+        )
+        if country_mapping_path is None:
+            country_mapping_path = legacy
+    return country_mapping_path
+
+
+def adding_up_store(ce_path, reduction, eta):
+    """Path of the adding_up reduced-damages store for ``reduction``.
+
+    Prefers ``{ce_path}/adding_up_{reduction}_eta{eta}.zarr``. If that store is
+    missing and the legacy ``{ce_path}/adding_up_{reduction}.zarr`` exists
+    (written by dscim <= 0.7.0, or by ``reduce_damages`` with ``eta=None``),
+    returns the legacy path and warns, naming both. If neither exists the
+    eta-suffixed path is returned and the caller reports it missing.
+    """
+    suffixed = f"{ce_path}/adding_up_{reduction}_eta{eta}.zarr"
+    legacy = f"{ce_path}/adding_up_{reduction}.zarr"
+    if os.path.exists(suffixed):
+        return suffixed
+    if os.path.exists(legacy):
+        warnings.warn(
+            f"{suffixed} not found; falling back to the legacy store {legacy}, "
+            "which carries no eta (dscim <= 0.7.0 naming). Re-run reduce_damages "
+            f"with eta={eta} to produce the eta-suffixed store.",
+            stacklevel=3,
+        )
+        return legacy
+    return suffixed
 
 
 class Climate:
@@ -96,7 +178,7 @@ class Climate:
     @property
     def gmsl(self):
         """Cached GMSL anomalies"""
-        gmsl = xr.open_zarr(self.gmsl_path).gmsl.to_dataframe().reset_index()
+        gmsl = xr.open_zarr(self.gmsl_path).to_dataframe().reset_index()
 
         return gmsl
 
@@ -306,7 +388,15 @@ class StackedDamages:
         histclim=None,
         ce_path=None,
         subset_dict=None,
+        geography=None,
+        country_mapping_path=None,
+        **kwargs,
     ):
+        geography = normalize_geography(geography)
+        country_mapping_path = resolve_country_mapping_path(
+            country_mapping_path, kwargs
+        )
+
         self.sector_path = sector_path
         self.save_path = save_path
         self.gdppc_bottom_code = gdppc_bottom_code
@@ -317,6 +407,14 @@ class StackedDamages:
         self.histclim = histclim
         self.ce_path = ce_path
         self.eta = eta
+        self.__dict__.update(**kwargs)
+        self.geography = geography
+        self.kwargs = kwargs
+        self.country_mapping_path = country_mapping_path
+        if country_mapping_path is not None:
+            self.country_mapping = pd.read_csv(country_mapping_path)
+        else:
+            self.country_mapping = None
 
         self.logger = logging.getLogger(__name__)
 
@@ -384,8 +482,8 @@ class StackedDamages:
     def adding_up_damages(self):
         """This property calls pre-calculated adding-up IR-level 'mean' over batches."""
 
-        mean_cc = f"{self.ce_path}/adding_up_cc.zarr"
-        mean_no_cc = f"{self.ce_path}/adding_up_no_cc.zarr"
+        mean_cc = adding_up_store(self.ce_path, "cc", self.eta)
+        mean_no_cc = adding_up_store(self.ce_path, "no_cc", self.eta)
 
         if os.path.exists(mean_cc) and os.path.exists(mean_no_cc):
             self.logger.info(

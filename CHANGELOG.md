@@ -7,6 +7,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+Brings in the eta-aware damage reduction of [PR #417](https://github.com/ClimateImpactLab/dscim/pull/417) and the per-region damage functions of [PR #450](https://github.com/ClimateImpactLab/dscim/pull/450) and [PR #460](https://github.com/ClimateImpactLab/dscim/pull/460), both by [@JMGilbert](https://github.com/JMGilbert), together with the geography aggregation first written for [PR #476](https://github.com/ClimateImpactLab/dscim/pull/476) by [@C1587S](https://github.com/C1587S).
+
+With the default `geography="globe"`, every menu output is what 0.7.0 produced. Everything else is opt-in, and every behaviour that changed emits a warning.
+
+### Added
+
+- `geography` on `MainRecipe` and its recipes, one of `"globe"` (default), `"ir"` or `"country"`. Under `"ir"` and `"country"`, `damage_function_points` returns an `xr.Dataset` with a `region` dimension instead of a `pd.DataFrame`, and global consumption is computed at that geography. ([PR #450](https://github.com/ClimateImpactLab/dscim/pull/450), [@JMGilbert](https://github.com/JMGilbert))
+- `individual_region`, which restricts the calculation to one impact region. ([PR #450](https://github.com/ClimateImpactLab/dscim/pull/450), [@JMGilbert](https://github.com/JMGilbert))
+- `Baseline.calculated_damages`, the unweighted impact-region adding-up damages the regional path needs. ([PR #450](https://github.com/ClimateImpactLab/dscim/pull/450), [@JMGilbert](https://github.com/JMGilbert))
+- `country_mapping_path`, the path to a csv with columns `ISO` and `MatchedISO` mapping impact-region prefixes to countries, loaded into `self.country_mapping`. Required for `geography="country"`. ([PR #476](https://github.com/ClimateImpactLab/dscim/pull/476), [@C1587S](https://github.com/C1587S))
+- `MainRecipe.damages_dataset`, `_aggregate_by_geography` and `_aggregate_to_country`, one aggregation shared by every recipe. ([PR #476](https://github.com/ClimateImpactLab/dscim/pull/476), [@C1587S](https://github.com/C1587S))
+- `EquityRecipe` supports `"globe"` only and raises `NotImplementedError` at construction for the others, because its certainty equivalent already collapses the region dimension. ([PR #476](https://github.com/ClimateImpactLab/dscim/pull/476), [@C1587S](https://github.com/C1587S))
+- `geography` is validated once in `MainRecipe.__init__`, and any unknown value raises `ValueError`. ([@C1587S](https://github.com/C1587S))
+- `normalize_geography()`, `GEOGRAPHIES`, `resolve_country_mapping_path()` and `adding_up_store()` in `dscim.menu.simple_storage`. ([@C1587S](https://github.com/C1587S))
+- Masking of illegal SSP and RCP combinations on the xarray path, matching what the global path already did. ([@C1587S](https://github.com/C1587S))
+
+### Changed
+
+- Every damage reduction recipe now takes an eta. `adding_up` previously did not. ([PR #417](https://github.com/ClimateImpactLab/dscim/pull/417), [@JMGilbert](https://github.com/JMGilbert))
+- Reduced damage stores carry the eta in their name, such as `adding_up_cc_eta1.0.zarr`. ([PR #417](https://github.com/ClimateImpactLab/dscim/pull/417), [@JMGilbert](https://github.com/JMGilbert))
+- `reduce_damages()` and `subset_USA_reduced_damages()` no longer branch on the recipe to build a store name. ([PR #417](https://github.com/ClimateImpactLab/dscim/pull/417), [@JMGilbert](https://github.com/JMGilbert))
+- `reduce_damages()` treats eta as a mapped dimension alongside batch. ([PR #417](https://github.com/ClimateImpactLab/dscim/pull/417), [@JMGilbert](https://github.com/JMGilbert))
+- `prep_mortality_damages()` takes several etas and merges the damages across an eta dimension. ([PR #417](https://github.com/ClimateImpactLab/dscim/pull/417), [@JMGilbert](https://github.com/JMGilbert))
+- `prep_mortality_damages()` supports mortality version 9, with VLY valuation and EPA population-averaged scaling. ([PR #417](https://github.com/ClimateImpactLab/dscim/pull/417), [@JMGilbert](https://github.com/JMGilbert))
+- `Climate.gmsl` returns every variable of the GMSL store rather than only `gmsl`. For the coastal store, which holds only `gmsl`, nothing changes. ([PR #450](https://github.com/ClimateImpactLab/dscim/pull/450), [@JMGilbert](https://github.com/JMGilbert))
+- Readers look for the eta-suffixed adding-up store first and fall back to the 0.7.0 name with a warning naming both, so stores written by earlier versions stay readable. ([@C1587S](https://github.com/C1587S))
+- That fallback keeps a 0.7.0 behaviour worth knowing. A run with an eta whose suffixed stores are missing uses the eta-less damages, and the warning names both paths. ([@C1587S](https://github.com/C1587S))
+- `reduce_damages(recipe="adding_up", eta=None)` writes the 0.7.0 store name rather than `_etaNone`, and warns. ([@C1587S](https://github.com/C1587S))
+- `individual_region` with `geography="globe"` is ignored and warns. In 0.7.0 it was ignored without a message. ([@C1587S](https://github.com/C1587S))
+- `scipy` is declared as a dependency in `pyproject.toml`, unpinned, because `dscim.utils.rff` imports it directly. It previously arrived through `statsmodels`. ([@C1587S](https://github.com/C1587S))
+
+### Deprecated
+
+- `geography="global"`. Use `geography="globe"`. Still accepted, emits a `DeprecationWarning`. ([@C1587S](https://github.com/C1587S))
+- `country_ISOs`. Use `country_mapping_path`. Still accepted, emits a `DeprecationWarning`, and both populate `self.country_mapping`. ([@C1587S](https://github.com/C1587S))
+
+### Removed
+
+- The assertion preventing the `adding_up` recipe from accepting an eta. ([PR #417](https://github.com/ClimateImpactLab/dscim/pull/417), [@JMGilbert](https://github.com/JMGilbert))
+- The assertion that quantile regression is incompatible with the `risk_aversion` recipe. ([PR #417](https://github.com/ClimateImpactLab/dscim/pull/417), [@JMGilbert](https://github.com/JMGilbert))
 
 ## [0.7.0] - 2025-08-15
 

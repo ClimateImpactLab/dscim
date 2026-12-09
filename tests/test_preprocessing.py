@@ -69,12 +69,8 @@ def test_subset_USA_reduced_damages(tmp_path, recipe):
 
     d = tmp_path / "USA_econ"
     d.mkdir()
-    if recipe == "adding_up":
-        infile = d / f"{sector}/{recipe}_{reduction}.zarr"
-        outfile = d / f"{sector}_USA/{recipe}_{reduction}.zarr"
-    else:
-        infile = d / f"{sector}/{recipe}_{reduction}_eta{eta}.zarr"
-        outfile = d / f"{sector}_USA/{recipe}_{reduction}_eta{eta}.zarr"
+    infile = d / f"{sector}/{recipe}_{reduction}_eta{eta}.zarr"
+    outfile = d / f"{sector}_USA/{recipe}_{reduction}_eta{eta}.zarr"
 
     ds_in = xr.Dataset(
         {
@@ -257,25 +253,6 @@ def test_sum_AMEL(tmp_path):
     )
 
 
-def test_reduce_damages_error_eta():
-    """
-    Test that reduce_damages complains when adding up is passed an eta argument
-    """
-    with pytest.raises(AssertionError) as excinfo:
-        reduce_damages(
-            "adding_up",
-            "cc",
-            10,
-            "dummy_sector1",
-            "/configdirectory/config.yml",
-            "/reductiondirectory/reduction.zarr",
-        )
-    assert (
-        str(excinfo.value)
-        == "Adding up does not take an eta argument. Please set to None."
-    )
-
-
 @pytest.mark.parametrize(
     "recipe, eta",
     [
@@ -366,14 +343,33 @@ def test_reduce_damages(tmp_path, recipe, eta):
         dummy_soecioeconomics_file, consolidated=True, mode="w"
     )
 
-    reduce_damages(
-        recipe,
-        "cc",
-        eta,
-        "dummy_sector1",
-        str(config_in),
-        str(dummy_soecioeconomics_file),
-    )
+    if eta is None:
+        # adding_up with eta=None keeps the legacy, unsuffixed store name
+        # (dscim <= 0.7.0) and warns, instead of writing "_etaNone".
+        with pytest.warns(UserWarning, match="legacy store"):
+            reduce_damages(
+                recipe,
+                "cc",
+                eta,
+                "dummy_sector1",
+                str(config_in),
+                str(dummy_soecioeconomics_file),
+            )
+        damages_reduced_actual_path = (
+            f"{reduced_damages_out}/dummy_sector1/{recipe}_cc.zarr"
+        )
+    else:
+        reduce_damages(
+            recipe,
+            "cc",
+            eta,
+            "dummy_sector1",
+            str(config_in),
+            str(dummy_soecioeconomics_file),
+        )
+        damages_reduced_actual_path = (
+            f"{reduced_damages_out}/dummy_sector1/{recipe}_cc_eta{eta}.zarr"
+        )
 
     damages_reduced_out_expected = (
         xr.Dataset(
@@ -403,15 +399,6 @@ def test_reduce_damages(tmp_path, recipe, eta):
         )
         + 38.39265060424805  # Since the dummy data gets set to less than the bottom code, set the expected output equal to the bottom code
     )
-
-    if recipe == "adding_up":
-        damages_reduced_actual_path = (
-            f"{reduced_damages_out}/dummy_sector1/{recipe}_cc.zarr"
-        )
-    else:
-        damages_reduced_actual_path = (
-            f"{reduced_damages_out}/dummy_sector1/{recipe}_cc_eta{eta}.zarr"
-        )
 
     xr.testing.assert_equal(
         xr.open_zarr(damages_reduced_actual_path), damages_reduced_out_expected

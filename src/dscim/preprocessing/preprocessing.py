@@ -1,5 +1,6 @@
 from pathlib import Path
 import os
+import warnings
 
 USER = os.getenv("USER")
 import dask.array as da
@@ -82,15 +83,6 @@ def reduce_damages(
     zero=False,
     quantreg=False,
 ):
-    if recipe == "adding_up":
-        assert (
-            eta is None
-        ), "Adding up does not take an eta argument. Please set to None."
-    # client = Client(n_workers=35, memory_limit="9G", threads_per_worker=1)
-
-    if recipe == "risk_aversion":
-        assert not quantreg, "Quantile regression is not compatible with risk aversion. Please set quantreg to False."
-
     with open(config) as stream:
         c = yaml.safe_load(stream)
         params = c["sectors"][sector]
@@ -123,15 +115,16 @@ def reduce_damages(
                     "model": 1,
                     "ssp": 1,
                 }
+            map_dims = ["eta"]
             if quantreg:
                 chunkies["batch"] = 1
-                ce_batch_dims = [i for i in gdppc.dims] + [
-                    i for i in ds.dims if i not in gdppc.dims
-                ]
             else:
-                ce_batch_dims = [i for i in gdppc.dims] + [
-                    i for i in ds.dims if i not in gdppc.dims and i != "batch"
-                ]
+                map_dims.append("batch")
+
+            ce_batch_dims = [i for i in gdppc.dims] + [
+                i for i in ds.dims if i not in gdppc.dims and i not in map_dims
+            ]
+
             ce_batch_coords = {c: ds[c].values for c in ce_batch_dims}
             ce_batch_coords["region"] = [
                 i for i in gdppc.region.values if i in ce_batch_coords["region"]
@@ -145,6 +138,8 @@ def reduce_damages(
     ).chunk(chunkies)
 
     other = xr.open_zarr(damages).chunk(chunkies)
+    if "eta" in other.coords:
+        other = other.sel(eta=eta, drop=True)
 
     out = other.map_blocks(
         ce_from_chunk,
@@ -171,8 +166,22 @@ def reduce_damages(
     out.attrs["filepath"] = str(damages)
 
     if recipe == "adding_up":
+        if eta is None:
+            # Keep the dscim <= 0.7.0 store name instead of writing "_etaNone",
+            # and say so. Readers fall back to this name with a warning.
+            store = f"{outpath}/{recipe}_{reduction}.zarr"
+            warnings.warn(
+                f"reduce_damages(recipe='adding_up', eta=None) writes the legacy "
+                f"store {store}. Pass eta explicitly to write "
+                f"{outpath}/{recipe}_{reduction}_eta<eta>.zarr; readers look for "
+                "the eta-suffixed store first and fall back to the legacy one "
+                "with a warning.",
+                stacklevel=2,
+            )
+        else:
+            store = f"{outpath}/{recipe}_{reduction}_eta{eta}.zarr"
         out.to_zarr(
-            f"{outpath}/{recipe}_{reduction}.zarr",
+            store,
             consolidated=True,
             mode="w",
         )
@@ -289,14 +298,9 @@ def subset_USA_reduced_damages(
     eta,
     input_path,
 ):
-    if recipe == "adding_up":
-        ds = xr.open_zarr(
-            f"{input_path}/{sector}/{recipe}_{reduction}.zarr",
-        )
-    elif recipe == "risk_aversion":
-        ds = xr.open_zarr(
-            f"{input_path}/{sector}/{recipe}_{reduction}_eta{eta}.zarr",
-        )
+    ds = xr.open_zarr(
+        f"{input_path}/{sector}/{recipe}_{reduction}_eta{eta}.zarr",
+    )
 
     US_territories = [
         "USA",
@@ -321,18 +325,11 @@ def subset_USA_reduced_damages(
     for var in subset.variables:
         subset[var].encoding.clear()
 
-    if recipe == "adding_up":
-        subset.to_zarr(
-            f"{input_path}/{sector}_USA/{recipe}_{reduction}.zarr",
-            consolidated=True,
-            mode="w",
-        )
-    elif recipe == "risk_aversion":
-        subset.to_zarr(
-            f"{input_path}/{sector}_USA/{recipe}_{reduction}_eta{eta}.zarr",
-            consolidated=True,
-            mode="w",
-        )
+    subset.to_zarr(
+        f"{input_path}/{sector}_USA/{recipe}_{reduction}_eta{eta}.zarr",
+        consolidated=True,
+        mode="w",
+    )
 
 
 def subset_USA_ssp_econ(

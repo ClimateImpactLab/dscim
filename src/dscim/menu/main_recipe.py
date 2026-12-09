@@ -1,5 +1,6 @@
 import os
 import logging
+import warnings
 import subprocess
 from subprocess import CalledProcessError
 from abc import ABC, abstractmethod
@@ -9,7 +10,12 @@ import xarray as xr
 from dscim.descriptors import cachedproperty
 from itertools import product
 from dscim.menu.decorators import save
-from dscim.menu.simple_storage import StackedDamages
+from dscim.menu.simple_storage import (
+    GEOGRAPHIES,
+    StackedDamages,
+    normalize_geography,
+    resolve_country_mapping_path,
+)
 from dscim.utils.utils import (
     model_outputs,
     compute_damages,
@@ -45,9 +51,28 @@ class MainRecipe(StackedDamages, ABC):
         Pure rate of time preference parameter
     fair_dims : list of str or None, optional
         List of dimensions over which the FAIR CE/mean/median options should be collapsed. Default value is ["simulation"], but lists such as ["simulation", "rcp", "ssp"] can be passed. Note: If dimensions other than 'simulation' are passed, 'median_params' fair aggregation cannot be passed.
+    geography : str or None, optional
+        Spatial resolution at which damage function points and consumption are
+        computed. ``"globe"`` (the default, also what ``None`` means) keeps the
+        behaviour dscim had before this parameter existed: damages are summed
+        over regions and ``damage_function_points`` is a ``pd.DataFrame``.
+        ``"ir"`` keeps impact regions and ``"country"`` aggregates to countries;
+        both return ``damage_function_points`` as an ``xr.Dataset`` with a
+        ``region`` dimension. ``"global"`` is a deprecated alias of ``"globe"``.
+    individual_region : str or None, optional
+        Impact region to restrict the calculation to when ``geography="ir"``.
+    country_mapping_path : str or None, optional
+        Path to the csv mapping impact-region ISO prefixes to countries
+        (columns ``ISO``, ``MatchedISO``); required for ``geography="country"``.
+        Loaded into ``self.country_mapping`` (a ``pd.DataFrame``). The old
+        keyword ``country_ISOs`` is still accepted and emits a
+        ``DeprecationWarning``.
     """
 
     NAME = ""
+    # Geographies a recipe can compute at. EquityRecipe narrows this to
+    # ("globe",) because its certainty equivalent collapses the region dim.
+    SUPPORTED_GEOGRAPHIES = GEOGRAPHIES
     CONST_DISC_RATES = [0.01, 0.015, 0.02, 0.025, 0.03, 0.05]
     DISCOUNT_TYPES = [
         "constant",
@@ -107,6 +132,9 @@ class MainRecipe(StackedDamages, ABC):
         extrap_formula=None,
         fair_dims=None,
         save_files=None,
+        geography=None,
+        individual_region=None,
+        country_mapping_path=None,
         **kwargs,
     ):
         if scc_quantiles is None:
@@ -195,6 +223,29 @@ class MainRecipe(StackedDamages, ABC):
                 "global_consumption_no_pulse",
             ]
 
+        # Normalise geography once, here, and hand the canonical value to
+        # StackedDamages so every branch below tests the same spelling.
+        geography = normalize_geography(geography)
+        # `country_ISOs` (deprecated) -> country_mapping_path; StackedDamages
+        # loads the csv into self.country_mapping.
+        country_mapping_path = resolve_country_mapping_path(
+            country_mapping_path, kwargs
+        )
+        # Damages and consumption must sit at the same spatial scale. Under
+        # "globe" damages are summed over every region, so a single-region
+        # consumption series would silently mix scales. dscim <= 0.7.0 ignored
+        # the keyword (it fell into **kwargs); keep that result and say so.
+        if individual_region is not None and geography == "globe":
+            warnings.warn(
+                f"individual_region={individual_region!r} has no effect with "
+                "geography='globe' (the default) and is ignored, as in "
+                "dscim <= 0.7.0; pass geography='ir' to compute a single-region "
+                "result.",
+                UserWarning,
+                stacklevel=2,
+            )
+            individual_region = None
+
         super().__init__(
             sector_path=sector_path,
             save_path=save_path,
@@ -204,6 +255,9 @@ class MainRecipe(StackedDamages, ABC):
             eta=eta,
             subset_dict=subset_dict,
             ce_path=ce_path,
+            geography=geography,
+            country_mapping_path=country_mapping_path,
+            kwargs=kwargs,
         )
 
         self.rho = rho
@@ -232,10 +286,18 @@ class MainRecipe(StackedDamages, ABC):
         self.extrap_formula = extrap_formula
         self.fair_dims = fair_dims
         self.save_files = save_files
+        self.geography = geography
+        self.individual_region = individual_region
         self.__dict__.update(**kwargs)
         self.kwargs = kwargs
 
         self.logger = logging.getLogger(__name__)
+
+        if self.geography not in self.SUPPORTED_GEOGRAPHIES:
+            raise NotImplementedError(
+                f"{type(self).__name__} supports geography in "
+                f"{list(self.SUPPORTED_GEOGRAPHIES)}, got {self.geography!r}."
+            )
 
         if self.quantreg_quantiles is not None:
             assert len(self.quantreg_quantiles) == len(
@@ -456,6 +518,104 @@ class MainRecipe(StackedDamages, ABC):
             pop = self.pop.mean(["model", "ssp"])
         return pop
 
+    def _aggregate_by_geography(
+        self, data: xr.DataArray, geography: str
+    ) -> xr.DataArray:
+        """Aggregate a region-indexed array to ``geography``.
+
+        Single implementation shared by every recipe.
+
+        Parameters
+        ----------
+        data : xr.DataArray
+            Array with a ``region`` dimension.
+        geography : str
+            One of ``"ir"``, ``"country"``, ``"globe"`` (already normalised).
+
+        Returns
+        -------
+        xr.DataArray
+            ``data`` unchanged for ``"ir"``; summed to countries for
+            ``"country"``; summed to a single ``region="globe"`` for ``"globe"``.
+        """
+        if geography == "ir":
+            return data
+
+        elif geography == "country":
+            if self.country_mapping is None:
+                raise ValueError(
+                    "geography='country' requires a country mapping; "
+                    "pass `country_mapping_path` (csv with columns ISO, MatchedISO)."
+                )
+            return self._aggregate_to_country(data)
+
+        elif geography == "globe":
+            return (
+                data.sum(dim="region")
+                .assign_coords({"region": "globe"})
+                .expand_dims("region")
+            )
+
+        raise ValueError(
+            f"Unknown geography {geography!r}. Valid options: {list(GEOGRAPHIES)}."
+        )
+
+    def _aggregate_to_country(self, data: xr.DataArray) -> xr.DataArray:
+        """Sum impact regions to countries using ``self.country_mapping``.
+
+        The mapping's ``ISO`` column is matched against the first three
+        characters of each region code. Regions whose ``MatchedISO`` is missing
+        are pooled under ``"nopop"``; regions with no mapping row under
+        ``"unknown"``.
+        """
+        mapping = {
+            row["ISO"]: row["MatchedISO"]
+            if str(row["MatchedISO"]) != "nan"
+            else "nopop"
+            for _, row in self.country_mapping.iterrows()
+        }
+        territories = [mapping.get(str(r)[:3], "unknown") for r in data.region.values]
+        return data.assign_coords({"region": territories}).groupby("region").sum()
+
+    def damages_dataset(self, geography="globe") -> xr.Dataset:
+        """Population-weighted damages aggregated to ``geography``, as xarray.
+
+        Regional-path counterpart of ``global_damages_calculation`` (which
+        stays pandas and is what ``geography="globe"`` uses). One
+        implementation for Baseline and RiskAversionRecipe; EquityRecipe
+        overrides it because its damages have no ``region`` dimension.
+
+        Parameters
+        ----------
+        geography : str, optional
+            One of ``"ir"``, ``"country"``, ``"globe"``.
+
+        Returns
+        -------
+        xr.Dataset
+            Variable ``damages`` with a ``region`` dimension (absent when
+            ``individual_region`` is set).
+        """
+        damages = self.calculated_damages
+        pop = self.collapsed_pop
+
+        if self.individual_region is not None:
+            pop = pop.sel(region=self.individual_region, drop=True)
+            if "region" in damages.dims:
+                damages = damages.sel(region=self.individual_region, drop=True)
+
+        ds = self._aggregate_by_geography(damages * pop, geography).to_dataset(
+            name="damages"
+        )
+
+        if "gwr" in self.discounting_type:
+            ds = ds.assign_coords(
+                ssp=str(list(self.gdp.ssp.values)),
+                model=str(list(self.gdp.model.values)),
+            )
+
+        return ds
+
     @abstractmethod
     def ce_cc_calculation(self):
         """Calculate CE damages depending on discount type"""
@@ -484,13 +644,25 @@ class MainRecipe(StackedDamages, ABC):
 
     @cachedproperty
     @save(name="damage_function_points")
-    def damage_function_points(self) -> pd.DataFrame:
-        """Global damages by RCP/GCM or SLR
+    def damage_function_points(self):
+        """Damages by RCP/GCM or SLR, merged with the climate variables.
+
+        Two implementations behind one name. With ``geography="globe"``
+        (the default) this is the pandas implementation of dscim <= 0.7.0,
+        unchanged, and returns a ``pd.DataFrame``. Any other geography uses
+        the xarray implementation and returns an ``xr.Dataset`` with a
+        ``region`` dimension.
 
         Returns
         --------
-            pd.DataFrame
+            pd.DataFrame when ``geography == "globe"``, otherwise xr.Dataset
         """
+        if self.geography != "globe":
+            return self._damage_function_points_xarray()
+        return self._damage_function_points_pandas()
+
+    def _damage_function_points_pandas(self) -> pd.DataFrame:
+        """Legacy implementation (``geography="globe"``), as in dscim <= 0.7.0."""
         df = self.global_damages_calculation()
 
         if "slr" in df.columns:
@@ -514,6 +686,55 @@ class MainRecipe(StackedDamages, ABC):
             df.loc[(df.gcm == "ACCESS1-0") & (df.rcp == "rcp85"), "anomaly"] = np.nan
 
         return df
+
+    def _damage_function_points_xarray(self) -> xr.Dataset:
+        """Regional implementation (``geography`` in ``"ir"``, ``"country"``).
+
+        Damages come from the shared ``damages_dataset`` and are merged with
+        the climate variables, keeping the ``region`` dimension.
+        """
+        ds = self.damages_dataset(geography=self.geography)
+
+        climate_vars = []
+        if "slr" in ds.coords:
+            climate_vars.append(
+                self.climate.gmsl.set_index(["slr", "year"]).to_xarray()
+            )
+        if "gcm" in ds.coords:
+            climate_vars.append(
+                self.climate.gmst.set_index(["gcm", "rcp", "year"]).to_xarray()
+            )
+
+        climate_ds = xr.merge(climate_vars)
+        ds = xr.merge([ds, climate_ds]).sel(year=ds.year)
+
+        return self._filter_illegal_combinations_xr(ds)
+
+    def _filter_illegal_combinations_xr(self, ds: xr.Dataset) -> xr.Dataset:
+        """Mask climate variables of SSP/RCP combinations that do not exist.
+
+        xarray counterpart of the ``.loc`` assignments in
+        ``_damage_function_points_pandas``: SSP1/rcp85 and SSP5/rcp45 get
+        NaN ``anomaly``/``gmsl``; agriculture sectors also NaN ``anomaly`` for
+        ACCESS1-0/rcp85. ``damages`` is never masked, as on the pandas path.
+        """
+        ssps = np.atleast_1d(ds.ssp.values) if "ssp" in ds.coords else []
+        if any(i in ssps for i in ["SSP1", "SSP5"]) and "rcp" in ds.coords:
+            self.logger.info("Dropping illegal model combinations.")
+            illegal = ((ds.ssp == "SSP1") & (ds.rcp == "rcp85")) | (
+                (ds.ssp == "SSP5") & (ds.rcp == "rcp45")
+            )
+            for var in [i for i in ds.data_vars if i in ["anomaly", "gmsl"]]:
+                ds[var] = xr.where(illegal, np.nan, ds[var])
+
+        # agriculture lacks ACCESS0-1/rcp85 combo
+        if "agriculture" in self.sector and "anomaly" in ds.data_vars:
+            self.logger.info("Dropping illegal model combinations for agriculture.")
+            ds["anomaly"] = xr.where(
+                (ds.gcm == "ACCESS1-0") & (ds.rcp == "rcp85"), np.nan, ds["anomaly"]
+            )
+
+        return ds
 
     def damage_function_calculation(self, damage_function_points, global_consumption):
         """The damage function model fit may be : (1) ssp specific, (2) ssp-model specific, (3) unique across ssp-model.
@@ -804,9 +1025,16 @@ class MainRecipe(StackedDamages, ABC):
         """
 
         # Calculate global consumption per capita
-        array_pc = self.global_consumption_calculation(
-            disc_type
-        ) / self.collapsed_pop.sum("region")
+        if self.geography == "globe":
+            # Legacy path: global population; no region dimension.
+            array_pc = self.global_consumption_calculation(
+                disc_type
+            ) / self.collapsed_pop.sum("region")
+        else:
+            # Regional path: divide by population at the same geography.
+            array_pc = self.global_consumption_calculation(
+                disc_type
+            ) / self._aggregate_by_geography(self.collapsed_pop, self.geography)
 
         if self.NAME == "equity":
             # equity recipe's growth is capped to
@@ -838,25 +1066,41 @@ class MainRecipe(StackedDamages, ABC):
     def global_consumption(self):
         """Global consumption without climate change"""
 
+        individual_region = self.individual_region
+
         # rff simulation means that GDP already exists out to 2300
         if 2300 in self.gdp.year:
             self.logger.debug("Global consumption found up to 2300.")
-            global_cons = self.gdp.sum("region").rename("global_consumption")
+            if individual_region is not None:
+                global_cons = self.gdp.sel(region=individual_region, drop=True).rename(
+                    "global_consumption"
+                )
+            else:
+                global_cons = self.gdp.sum("region").rename("global_consumption")
         else:
             self.logger.info("Extrapolating global consumption.")
 
             # holding population constant
             # from 2100 to 2300 with 2099 values
-            pop = self.collapsed_pop.sum("region")
+            if individual_region is not None:
+                pop = self.collapsed_pop.sel(region=individual_region, drop=True)
+            elif self.geography == "globe":
+                # Legacy path: global population.
+                pop = self.collapsed_pop.sum("region")
+            else:
+                # Regional path: population at the same geography as
+                # global_consumption_per_capita.
+                pop = self._aggregate_by_geography(self.collapsed_pop, self.geography)
             pop = pop.reindex(
                 year=range(pop.year.min().values, self.ext_end_year + 1),
                 method="ffill",
             )
 
             # Calculate global consumption back by
-            global_cons = (
-                self.global_consumption_per_capita(self.discounting_type) * pop
-            )
+            global_cons_pc = self.global_consumption_per_capita(self.discounting_type)
+            if individual_region is not None:
+                global_cons_pc = global_cons_pc.sel(region=individual_region, drop=True)
+            global_cons = global_cons_pc * pop
 
         # Add dimension
         # @TODO: remove this line altogether
@@ -964,17 +1208,24 @@ class MainRecipe(StackedDamages, ABC):
     @save(name="global_consumption_no_pulse")
     def global_consumption_no_pulse(self):
         """Global consumption under FAIR control scenario."""
-
+        individual_region = self.individual_region
         fair_control = self.climate.fair_control
 
         if self.clip_gmsl:
             fair_control["gmsl"] = np.minimum(fair_control["gmsl"], self.gmsl_max)
 
-        damages = compute_damages(
-            fair_control,
-            betas=self.damage_function_coefficients,
-            formula=self.formula,
-        )
+        if individual_region is not None:
+            damages = compute_damages(
+                fair_control,
+                betas=self.damage_function_coefficients.sel(region=individual_region),
+                formula=self.formula,
+            )
+        else:
+            damages = compute_damages(
+                fair_control,
+                betas=self.damage_function_coefficients,
+                formula=self.formula,
+            )
 
         cc_cons = self.global_consumption - damages
 
@@ -995,17 +1246,24 @@ class MainRecipe(StackedDamages, ABC):
     @save(name="global_consumption_pulse")
     def global_consumption_pulse(self):
         """Global consumption under FAIR pulse scenario."""
-
+        individual_region = self.individual_region
         fair_pulse = self.climate.fair_pulse
 
         if self.clip_gmsl:
             fair_pulse["gmsl"] = np.minimum(fair_pulse["gmsl"], self.gmsl_max)
 
-        damages = compute_damages(
-            fair_pulse,
-            betas=self.damage_function_coefficients,
-            formula=self.formula,
-        )
+        if individual_region is not None:
+            damages = compute_damages(
+                fair_pulse,
+                betas=self.damage_function_coefficients.sel(region=individual_region),
+                formula=self.formula,
+            )
+        else:
+            damages = compute_damages(
+                fair_pulse,
+                betas=self.damage_function_coefficients,
+                formula=self.formula,
+            )
 
         cc_cons = self.global_consumption - damages
         gc_no_pulse = []
